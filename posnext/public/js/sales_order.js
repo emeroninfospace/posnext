@@ -1,13 +1,90 @@
 // Copyright (c) 2025, Emeron and contributors
 // For license information, please see license.txt
 
-frappe.ui.form.on('Sales Order', {
-    company() {
-        erpnext.selling.dimensions.update_dimension(this.frm, this.frm.doctype);
-        this.frm.set_value("set_warehouse", "");
-        this.frm.set_value("taxes_and_charges", "");
-    },
+// POSNext: POS Profile docs and tax template rows are fetched once per
+// browser session and reused for every new order, instead of several server
+// calls each time an order is started.
+frappe.provide("posnext.cache");
+posnext.cache.pos_profiles = posnext.cache.pos_profiles || {};
+posnext.cache.tax_rows = posnext.cache.tax_rows || {};
 
+function posnext_get_pos_profile(name) {
+    if (!posnext.cache.pos_profiles[name]) {
+        posnext.cache.pos_profiles[name] = frappe.db.get_doc('POS Profile', name).catch((e) => {
+            delete posnext.cache.pos_profiles[name];
+            throw e;
+        });
+    }
+    return posnext.cache.pos_profiles[name];
+}
+
+function posnext_get_tax_rows(template) {
+    if (!posnext.cache.tax_rows[template]) {
+        posnext.cache.tax_rows[template] = frappe.call({
+            method: 'erpnext.controllers.accounts_controller.get_taxes_and_charges',
+            args: {
+                master_doctype: 'Sales Taxes and Charges Template',
+                master_name: template,
+            },
+        }).then((r) => r.message || []).catch((e) => {
+            delete posnext.cache.tax_rows[template];
+            throw e;
+        });
+    }
+    return posnext.cache.tax_rows[template];
+}
+
+function posnext_current_vat_type() {
+    return window.cur_pos && window.cur_pos.item_selector && window.cur_pos.item_selector.vat_type
+        ? window.cur_pos.item_selector.vat_type
+        : 'Shop Sales';
+}
+
+function posnext_set_tax_rows(frm, template) {
+    return posnext_get_tax_rows(template).then((rows) => {
+        // the VAT type may have changed while the rows were loading
+        if (frm.doc.taxes_and_charges !== template) return;
+        frm.clear_table('taxes');
+        rows.forEach((tax) => Object.assign(frm.add_child('taxes'), tax));
+        frm.refresh_field('taxes');
+        frm.cscript.calculate_taxes_and_totals();
+    });
+}
+
+// Apply the VAT type chosen in the POS (Shop Sales = POS Profile tax template,
+// Export Sales = no tax). Does nothing when the order already has it.
+function posnext_apply_vat(frm, pos_profile) {
+    const vat_type = posnext_current_vat_type();
+
+    if (frm.doc.custom_type !== vat_type) {
+        frm.doc.custom_type = vat_type;
+        frm.refresh_field('custom_type');
+    }
+
+    if (vat_type === 'Shop Sales' && pos_profile.taxes_and_charges) {
+        const template = pos_profile.taxes_and_charges;
+        if (frm.doc.taxes_and_charges === template && (frm.doc.taxes || []).length) {
+            return Promise.resolve();
+        }
+        // set directly: set_value would also make ERPNext fetch the same rows again
+        frm.doc.taxes_and_charges = template;
+        frm.refresh_field('taxes_and_charges');
+        return posnext_set_tax_rows(frm, template);
+    }
+
+    if (vat_type === 'Export Sales') {
+        frm.doc.taxes_and_charges = '';
+        frm.refresh_field('taxes_and_charges');
+        frm.clear_table('taxes');
+        frm.refresh_field('taxes');
+        if (frm.cscript && frm.cscript.calculate_taxes_and_totals) {
+            frm.cscript.calculate_taxes_and_totals();
+        }
+    }
+    return Promise.resolve();
+}
+
+frappe.ui.form.on('Sales Order', {
     refresh(frm) {
         // Add WhatsApp button for POS orders
         if (frm.doc.docstatus === 1 && frm.doc.is_pos) {
@@ -19,86 +96,38 @@ frappe.ui.form.on('Sales Order', {
 
     set_pos_data(frm) {
         // Load POS Profile data including taxes
-        if (frm.doc.pos_profile) {
-            console.log("Loading POS Profile data:", frm.doc.pos_profile); // Debug
-            frappe.db.get_doc('POS Profile', frm.doc.pos_profile).then(pos_profile => {
-                console.log("POS Profile loaded:", pos_profile); // Debug
-                console.log("POS Profile taxes_and_charges:", pos_profile.taxes_and_charges); // Debug
-                
-                // Check VAT Type from item selector if available
-                const vat_type = window.cur_pos && window.cur_pos.item_selector && window.cur_pos.item_selector.vat_type 
-                    ? window.cur_pos.item_selector.vat_type 
-                    : 'Shop Sales'; // Default to Shop Sales
-                
-                // Set custom_type field in sales order
-                if (vat_type) {
-                    frm.set_value('custom_type', vat_type);
-                }
-                
-                // Set taxes and charges from POS Profile only if VAT Type is "Shop Sales"
-                if (vat_type === 'Shop Sales' && pos_profile.taxes_and_charges) {
-                    console.log("Setting taxes_and_charges:", pos_profile.taxes_and_charges); // Debug
-                    frm.set_value('taxes_and_charges', pos_profile.taxes_and_charges);
-                    // Trigger taxes_and_charges to load the actual tax rows
-                    frm.trigger('taxes_and_charges');
-                } else if (vat_type === 'Export Sales') {
-                    // Clear taxes for zero VAT
-                    frm.set_value('taxes_and_charges', '');
-                    frm.clear_table('taxes');
-                    frm.refresh_field('taxes');
-                }
-                
-                // Set other POS Profile fields
-                if (pos_profile.selling_price_list && !frm.doc.selling_price_list) {
-                    frm.set_value('selling_price_list', pos_profile.selling_price_list);
-                }
-                
-                if (pos_profile.warehouse && !frm.doc.set_warehouse) {
-                    frm.set_value('set_warehouse', pos_profile.warehouse);
-                }
-                
-                if (pos_profile.currency && !frm.doc.currency) {
-                    frm.set_value('currency', pos_profile.currency);
-                }
-            });
-        }
+        if (!frm.doc.pos_profile) return;
+
+        return posnext_get_pos_profile(frm.doc.pos_profile).then((pos_profile) => {
+            if (pos_profile.selling_price_list && !frm.doc.selling_price_list) {
+                frm.set_value('selling_price_list', pos_profile.selling_price_list);
+            }
+            if (pos_profile.warehouse && !frm.doc.set_warehouse) {
+                frm.set_value('set_warehouse', pos_profile.warehouse);
+            }
+            if (pos_profile.currency && !frm.doc.currency) {
+                frm.set_value('currency', pos_profile.currency);
+            }
+            return posnext_apply_vat(frm, pos_profile);
+        });
+    },
+
+    // Called by the POS when the VAT type (Shop / Export Sales) is changed
+    posnext_apply_vat(frm) {
+        if (!frm.doc.pos_profile) return;
+        return posnext_get_pos_profile(frm.doc.pos_profile).then((pos_profile) => posnext_apply_vat(frm, pos_profile));
     },
 
     pos_profile(frm) {
         // When POS Profile changes, load the data
-        frm.trigger('set_pos_data');
+        return frm.trigger('set_pos_data');
     },
 
     taxes_and_charges(frm) {
-        // Load tax template rows when taxes_and_charges is set
-        if (frm.doc.taxes_and_charges) {
-            console.log("Loading taxes from template:", frm.doc.taxes_and_charges); // Debug
-            frappe.call({
-                method: 'erpnext.controllers.accounts_controller.get_taxes_and_charges',
-                args: {
-                    'master_doctype': 'Sales Taxes and Charges Template',
-                    'master_name': frm.doc.taxes_and_charges
-                },
-                callback: function(r) {
-                    console.log("Tax template response:", r); // Debug
-                    if (!r.exc && r.message) {
-                        console.log("Tax rows from template:", r.message); // Debug
-                        // Clear existing taxes
-                        frm.clear_table('taxes');
-                        
-                        // Add taxes from template
-                        r.message.forEach(function(tax) {
-                            let row = frm.add_child('taxes');
-                            Object.assign(row, tax);
-                        });
-                        
-                        console.log("Taxes after adding:", frm.doc.taxes); // Debug
-                        frm.refresh_field('taxes');
-                        frm.cscript.calculate_taxes_and_totals();
-                        console.log("Taxes after calculation:", frm.doc.taxes); // Debug
-                    }
-                }
-            });
+        // ERPNext already loads the tax rows on normal Sales Order forms;
+        // only POSNext orders need them loaded here (from the cache).
+        if (frm.doc.custom_is_posnext && frm.doc.taxes_and_charges) {
+            return posnext_set_tax_rows(frm, frm.doc.taxes_and_charges);
         }
     }
 });

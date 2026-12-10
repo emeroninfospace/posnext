@@ -859,17 +859,9 @@ posnext.PointOfSale.Controller = class {
 
 		if (!this.frm.doc.company) return;
 
-		return this.frm.trigger("set_pos_data").then(() => {
-			// Set custom_type from VAT type selection
-			if (this.item_selector && this.item_selector.vat_type) {
-				this.frm.doc.custom_type = this.item_selector.vat_type;
-			}
-			
-			// After POS data is set, update VAT based on VAT type selection
-			if (this.item_selector && this.item_selector.update_vat_on_sales_order) {
-				this.item_selector.update_vat_on_sales_order();
-			}
-		});
+		// set_pos_data (sales_order.js) also applies the VAT type chosen in the
+		// item selector, so no separate update_vat_on_sales_order call is needed.
+		return this.frm.trigger("set_pos_data");
 	}
 
 	set_pos_profile_status() {

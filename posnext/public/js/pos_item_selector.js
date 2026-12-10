@@ -213,6 +213,8 @@ posnext.PointOfSale.ItemSelector = class {
 			this.price_list = res.message.selling_price_list;
 		}
 
+		// the full (unsearched) list is being loaded
+		this.showing_all_items = true;
 		this.get_items({}).then(({message}) => {
 			this.render_item_list(message.items);
 		});
@@ -693,29 +695,9 @@ posnext.PointOfSale.ItemSelector = class {
 			window.cur_pos.item_selector = me;
 		}
 
-		// Set custom_type field in sales order
-		if (frm.doc && frm.doc.doctype === 'Sales Order') {
-			frm.set_value('custom_type', me.vat_type);
-		}
-
-		if (me.vat_type === 'Shop Sales') {
-			// Apply VAT 5% - get taxes_and_charges from POS Profile
-			if (frm.doc.pos_profile) {
-				frappe.db.get_doc('POS Profile', frm.doc.pos_profile).then(pos_profile => {
-					if (pos_profile.taxes_and_charges) {
-						frm.set_value('taxes_and_charges', pos_profile.taxes_and_charges);
-						frm.trigger('taxes_and_charges');
-					}
-				});
-			}
-		} else if (me.vat_type === 'Export Sales') {
-			// Remove VAT - clear taxes_and_charges
-			frm.set_value('taxes_and_charges', '');
-			frm.clear_table('taxes');
-			frm.refresh_field('taxes');
-			if (frm.cscript && frm.cscript.calculate_taxes_and_totals) {
-				frm.cscript.calculate_taxes_and_totals();
-			}
+		// Shop Sales: POS Profile tax template; Export Sales: no tax (see sales_order.js)
+		if (frm.doc.doctype === 'Sales Order') {
+			return frm.trigger('posnext_apply_vat');
 		}
 	}
 
@@ -743,7 +725,7 @@ posnext.PointOfSale.ItemSelector = class {
 	bind_events() {
 		const me = this;
 		if(!window.onScan){
-			frappe.require("https://cdn.jsdelivr.net/npm/onscan.js/onscan.min.js", function() {
+			frappe.require("/assets/posnext/js/lib/onscan.min.js", function() {
 			window.onScan = onScan;
 
 			onScan.decodeKeyEvent = function (oEvent) {
@@ -812,6 +794,9 @@ posnext.PointOfSale.ItemSelector = class {
 			clearTimeout(this.last_search);
 			this.last_search = setTimeout(() => {
 				const search_term = e.target.value;
+				// An empty search box while the full list is already shown (e.g. the
+				// input event fired when the POS starts) needs no second load.
+				if (!search_term && this.showing_all_items) return;
 				this.filter_items({ search_term });
 			}, 300);
 
@@ -871,6 +856,7 @@ posnext.PointOfSale.ItemSelector = class {
 	}
 
 	filter_items({ search_term='' }={}) {
+		this.showing_all_items = !search_term;
 		if (search_term) {
 			search_term = search_term.toLowerCase();
 

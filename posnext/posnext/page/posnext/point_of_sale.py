@@ -184,27 +184,48 @@ def get_items(start, page_length, price_list, item_group, pos_profile, search_te
 	if not items_data:
 		return result
 
+	# Load UOMs, prices and racks for the whole page in a few queries instead of
+	# several queries (and a full Item document) per item.
+	item_codes = [item.item_code for item in items_data]
+
+	uoms_by_item = {}
+	for row in frappe.get_all(
+		"UOM Conversion Detail",
+		filters={"parent": ["in", item_codes]},
+		fields=["parent", "uom", "conversion_factor"],
+		order_by="idx asc",
+	):
+		uoms_by_item.setdefault(row.parent, []).append(row)
+
+	price_by_item = {}
+	for row in frappe.get_all(
+		"Item Price",
+		filters={"price_list": price_list, "item_code": ["in", item_codes], "selling": True},
+		fields=["item_code", "price_list_rate", "currency", "uom", "batch_no"],
+		order_by="creation desc",
+	):
+		# newest price per item, as before
+		price_by_item.setdefault(row.item_code, row)
+
+	rack_by_item = {}
+	if custom_show_logical_rack:
+		for row in frappe.get_all(
+			"Logical Rack",
+			filters={"item": ["in", item_codes], "pos_profile": pos_profile},
+			fields=["item", "rack_id"],
+			order_by="creation asc",
+		):
+			rack_by_item.setdefault(row.item, row.rack_id)
+
 	for item in items_data:
-		if custom_show_logical_rack:
-			rack = frappe.db.sql(""" SELECT * FROM `tabLogical Rack` WHERE item=%s and pos_profile=%s """,(item.item_code,pos_profile),as_dict=1)
-			if len(rack) > 0:
-				item['rack'] = rack[0].rack_id
-				item['custom_logical_rack'] = rack[0].rack_id
-		uoms = frappe.get_doc("Item", item.item_code).get("uoms", [])
-		item["custom_item_uoms"] = frappe.db.get_all("UOM Conversion Detail", {"parent": item.item_code}, ["uom"], pluck="uom")
+		if item.item_code in rack_by_item:
+			item['rack'] = rack_by_item[item.item_code]
+			item['custom_logical_rack'] = rack_by_item[item.item_code]
+		uoms = uoms_by_item.get(item.item_code, [])
+		item["custom_item_uoms"] = [d.uom for d in uoms]
 		item.actual_qty, *_ = get_stock_availability(item.item_code, warehouse)
 		item.uom = item.stock_uom
-		item_price = frappe.get_all(
-			"Item Price",
-			fields=["price_list_rate", "currency", "uom", "batch_no"],
-			filters={
-				"price_list": price_list,
-				"item_code": item.item_code,
-				"selling": True,
-			},
-			order_by="creation desc",
-			limit=1
-		)
+		item_price = [price_by_item[item.item_code]] if item.item_code in price_by_item else []
 
 		if not item_price:
 			result.append(item)

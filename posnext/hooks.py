@@ -21,8 +21,12 @@ app_include_js = [
     # "/assets/posnext/js/pos_past_order_list.js",
     # "/assets/posnext/js/pos_past_order_summary.js",
     # "/assets/posnext/js/pos_payment.js",
-    "posnext.bundle.js",
-    "/assets/posnext/js/pos_override.js",
+    # posnext.bundle.js is loaded only by the posnext page (frappe.require in
+    # posnext/page/posnext/posnext.js), not on every desk page.
+    # pos_override.js patched ERPNext's own POS (not POSNext), called a method
+    # that does not exist and threw an error on every desk page.
+    # "posnext.bundle.js",
+    # "/assets/posnext/js/pos_override.js",
 ]
 
 # include js, css files in header of web template
