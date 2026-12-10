@@ -120,21 +120,26 @@ def get_items(start, page_length, price_list, item_group, pos_profile, search_te
 
 	lft, rgt = frappe.db.get_value("Item Group", item_group, ["lft", "rgt"])
 
-	bin_join_selection, bin_join_condition,bin_valuation_rate,bin_join_condition_valuation = "", "","",""
+	bin_join_selection, bin_join_condition, bin_valuation_rate = "", "", ""
 	if not custom_skip_stock_transaction_validation:
-		if hide_unavailable_items:
-			bin_join_selection = ", `tabBin` bin"
-			bin_join_condition = (
-				"AND bin.warehouse = %(warehouse)s AND bin.item_code = item.name AND bin.actual_qty > 0"
-			)
-
-		if not bin_join_selection:
-			bin_join_selection = ", `tabBin` bin"
-		bin_valuation_rate = "bin.valuation_rate, bin.valuation_rate as custom_valuation_rate,"
-	
-		bin_join_condition_valuation = (
-			"AND bin.warehouse = %(warehouse)s AND bin.item_code = item.name"
+		# LEFT JOIN: items with no Bin in the POS warehouse (e.g. stock received
+		# only in another warehouse) must still be listed, with 0 stock.
+		bin_join_selection = (
+			"LEFT JOIN `tabBin` bin ON bin.item_code = item.name AND bin.warehouse = %(warehouse)s"
 		)
+		if hide_unavailable_items:
+			bin_join_condition = "AND bin.actual_qty > 0"
+
+		# Incoming rate: POS warehouse first, else the item's rate in another
+		# warehouse, else the Item's own valuation rate.
+		valuation = """COALESCE(
+			NULLIF(bin.valuation_rate, 0),
+			(SELECT other_bin.valuation_rate FROM `tabBin` other_bin
+				WHERE other_bin.item_code = item.name AND other_bin.valuation_rate > 0
+				ORDER BY other_bin.modified DESC LIMIT 1),
+			item.valuation_rate,
+			0)"""
+		bin_valuation_rate = f"{valuation} AS valuation_rate, {valuation} AS custom_valuation_rate,"
 
 	items_data = frappe.db.sql(
 		"""
@@ -158,7 +163,6 @@ def get_items(start, page_length, price_list, item_group, pos_profile, search_te
 			AND item.item_group in (SELECT name FROM `tabItem Group` WHERE lft >= {lft} AND rgt <= {rgt})
 			AND {condition}
 			{bin_join_condition}
-			{bin_join_condition_valuation}
 		ORDER BY
 			item.name asc
 		LIMIT
@@ -171,7 +175,6 @@ def get_items(start, page_length, price_list, item_group, pos_profile, search_te
 			bin_join_selection=bin_join_selection,
 			bin_valuation_rate=bin_valuation_rate,
 			bin_join_condition=bin_join_condition,
-			bin_join_condition_valuation=bin_join_condition_valuation
 		),
 		{"warehouse": warehouse},
 		as_dict=1,
