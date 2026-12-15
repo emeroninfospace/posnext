@@ -6,7 +6,7 @@ import json
 from typing import Dict, Optional
 
 import frappe
-from frappe.utils import cint, get_datetime
+from frappe.utils import cint, flt, get_datetime
 from frappe.utils.nestedset import get_root_of
 
 from erpnext.accounts.doctype.pos_invoice.pos_invoice import get_stock_availability
@@ -14,7 +14,53 @@ from erpnext.accounts.doctype.pos_profile.pos_profile import get_child_nodes, ge
 from erpnext.stock.utils import scan_barcode
 
 
-def search_by_term(search_term,custom_show_alternative_item_for_pos_search, warehouse, price_list):
+def get_pos_stock_warehouses(pos_profile, warehouse):
+	"""Warehouses whose stock is added up in the POS item list: the POS Profile
+	warehouse plus the warehouses in 'Show Stock From Warehouses'
+	(custom_stock_warehouses). A group warehouse counts every warehouse under it."""
+	warehouses = [warehouse] if warehouse else []
+	if not pos_profile or not frappe.get_meta("POS Profile").has_field("custom_stock_warehouses"):
+		return warehouses
+
+	selected = frappe.get_all(
+		"POS Stock Warehouse",
+		filters={"parent": pos_profile, "parenttype": "POS Profile", "parentfield": "custom_stock_warehouses"},
+		pluck="warehouse",
+		order_by="idx asc",
+	)
+	for name in selected:
+		details = frappe.db.get_value("Warehouse", name, ["is_group", "lft", "rgt"], as_dict=True)
+		if not details:
+			continue
+		if details.is_group:
+			children = frappe.get_all(
+				"Warehouse",
+				filters={"lft": [">", details.lft], "rgt": ["<", details.rgt], "is_group": 0},
+				pluck="name",
+				order_by="lft asc",
+			)
+		else:
+			children = [name]
+		for child in children:
+			if child not in warehouses:
+				warehouses.append(child)
+	return warehouses
+
+
+def get_total_stock_availability(item_code, warehouses):
+	"""ERPNext's POS stock availability, added up over the given warehouses."""
+	if len(warehouses) == 1:
+		qty, *_ = get_stock_availability(item_code, warehouses[0])
+		return qty
+	total = 0
+	for warehouse in warehouses:
+		qty, *_ = get_stock_availability(item_code, warehouse)
+		total += flt(qty)
+	# avoid float noise such as 424.91700000000003 in the item list
+	return flt(total, 6)
+
+
+def search_by_term(search_term,custom_show_alternative_item_for_pos_search, warehouse, price_list, stock_warehouses=None):
 	result = search_for_serial_or_batch_or_barcode_number(search_term) or {}
 
 	item_code = result.get("item_code", "")
@@ -56,7 +102,7 @@ def search_by_term(search_term,custom_show_alternative_item_for_pos_search, ware
 				}
 			)
 
-	item_stock_qty, is_stock_item = get_stock_availability(item_code, warehouse)
+	item_stock_qty = get_total_stock_availability(item_code, stock_warehouses or [warehouse])
 	item_stock_qty = item_stock_qty // item.get("conversion_factor", 1)
 	item.update({"actual_qty": item_stock_qty})
 
@@ -102,10 +148,13 @@ def get_items(start, page_length, price_list, item_group, pos_profile, search_te
 		"POS Profile", pos_profile, ["warehouse", "hide_unavailable_items","custom_show_last_incoming_rate","custom_show_alternative_item_for_pos_search","custom_show_logical_rack", "custom_skip_stock_transaction_validation"]
 	)
 
+	# stock shown in the item list: POS warehouse + 'Show Stock From Warehouses'
+	stock_warehouses = get_pos_stock_warehouses(pos_profile, warehouse)
+
 	result = []
 
 	if search_term:
-		result = search_by_term(search_term,custom_show_alternative_item_for_pos_search, warehouse, price_list) or []
+		result = search_by_term(search_term,custom_show_alternative_item_for_pos_search, warehouse, price_list, stock_warehouses) or []
 		if result:
 			return result
 	alt_items = []
@@ -128,7 +177,13 @@ def get_items(start, page_length, price_list, item_group, pos_profile, search_te
 			"LEFT JOIN `tabBin` bin ON bin.item_code = item.name AND bin.warehouse = %(warehouse)s"
 		)
 		if hide_unavailable_items:
-			bin_join_condition = "AND bin.actual_qty > 0"
+			if len(stock_warehouses) > 1:
+				# total stock over all the stock warehouses
+				bin_join_condition = """AND (SELECT SUM(stock_bin.actual_qty) FROM `tabBin` stock_bin
+					WHERE stock_bin.item_code = item.name
+					AND stock_bin.warehouse IN %(stock_warehouses)s) > 0"""
+			else:
+				bin_join_condition = "AND bin.actual_qty > 0"
 
 		# Incoming rate: POS warehouse first, else the item's rate in another
 		# warehouse, else the Item's own valuation rate.
@@ -176,7 +231,7 @@ def get_items(start, page_length, price_list, item_group, pos_profile, search_te
 			bin_valuation_rate=bin_valuation_rate,
 			bin_join_condition=bin_join_condition,
 		),
-		{"warehouse": warehouse},
+		{"warehouse": warehouse, "stock_warehouses": tuple(stock_warehouses) or ("",)},
 		as_dict=1,
 	)
 
@@ -223,7 +278,7 @@ def get_items(start, page_length, price_list, item_group, pos_profile, search_te
 			item['custom_logical_rack'] = rack_by_item[item.item_code]
 		uoms = uoms_by_item.get(item.item_code, [])
 		item["custom_item_uoms"] = [d.uom for d in uoms]
-		item.actual_qty, *_ = get_stock_availability(item.item_code, warehouse)
+		item.actual_qty = get_total_stock_availability(item.item_code, stock_warehouses or [warehouse])
 		item.uom = item.stock_uom
 		item_price = [price_by_item[item.item_code]] if item.item_code in price_by_item else []
 
