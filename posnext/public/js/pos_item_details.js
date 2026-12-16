@@ -304,27 +304,32 @@ posnext.PointOfSale.ItemDetails = class {
 		if (this.warehouse_control) {
 			this.warehouse_control.df.reqd = 1;
 			this.warehouse_control.df.onchange = function() {
-				if (this.value) {
-					me.events.form_updated(me.current_item, 'warehouse', this.value).then(() => {
+				const warehouse = this.value;
+				if (!warehouse) return;
+				const item_code = me.item_row.item_code;
+				me.events.form_updated(me.current_item, 'warehouse', warehouse)
+					// Always fetch the stock of the chosen warehouse. The cached stock
+					// map is normally empty here, which used to raise an error and
+					// leave "Qty (Warehouse)" showing the previous warehouse's stock.
+					.then(() => me.events.get_available_stock(item_code, warehouse))
+					.then(() => {
+						// the warehouse was changed again while this one was loading
+						if (me.warehouse_control.get_value() !== warehouse) return;
 						me.item_stock_map = me.events.get_item_stock_map();
-						const available_qty = me.item_stock_map[me.item_row.item_code][this.value][0];
-						const is_stock_item = Boolean(me.item_stock_map[me.item_row.item_code][this.value][1]);
-						if (available_qty === undefined) {
-							me.events.get_available_stock(me.item_row.item_code, this.value).then(() => {
-								// item stock map is updated now reset warehouse
-								me.warehouse_control.set_value(this.value);
-							})
-						} else if (available_qty === 0 && is_stock_item) {
-							me.warehouse_control.set_value('');
-							const bold_item_code = me.item_row.item_code.bold();
-							const bold_warehouse = this.value.bold();
-							frappe.throw(
-								__('Item Code: {0} is not available under warehouse {1}.', [bold_item_code, bold_warehouse])
-							);
+						const [available_qty, is_stock_item] =
+							((me.item_stock_map[item_code] || {})[warehouse]) || [];
+						me.actual_qty_control.set_value(flt(available_qty));
+						const alert_key = item_code + '::' + warehouse;
+						if (is_stock_item && !(flt(available_qty) > 0) && me.last_no_stock_alert !== alert_key) {
+							// the change event can fire twice; warn once per item + warehouse
+							me.last_no_stock_alert = alert_key;
+							frappe.show_alert({
+								message: __('Item Code: {0} has no stock in warehouse {1}.',
+									[item_code.bold(), warehouse.bold()]),
+								indicator: 'orange'
+							});
 						}
-						me.actual_qty_control.set_value(available_qty);
 					});
-				}
 			}
 			this.warehouse_control.df.get_query = () => {
 				return {
