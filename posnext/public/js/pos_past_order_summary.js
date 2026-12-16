@@ -87,7 +87,7 @@ posnext.PointOfSale.PastOrderSummary = class {
 					<div class="cashier">${__('Sold by')}: ${doc.owner}</div>
 				</div>
 				<div class="right-section">
-					<div class="paid-amount">${format_currency(doc.paid_amount, doc.currency)}</div>
+					<div class="paid-amount">${format_currency(doc.doctype === 'Sales Order' ? (doc.rounded_total || doc.grand_total) : doc.paid_amount, doc.currency)}</div>
 					<div class="invoice-name">${doc.name}</div>
 					<span class="indicator-pill whitespace-nowrap ${indicator_color}"><span>${doc.status}</span></span>
 				</div>`;
@@ -375,7 +375,7 @@ posnext.PointOfSale.PastOrderSummary = class {
 			return [{ condition: true, visible_btns: ['Print Receipt', 'Email Receipt','Send Whatsapp', 'New Order'] }];
 
 		return [
-			{ condition: this.doc.docstatus === 0, visible_btns: ['Print Receipt','Edit Order', 'Delete Order','Send Whatsapp'] },
+			{ condition: this.doc.docstatus === 0, visible_btns: ['Print Receipt','Edit in Cart', 'Delete Order','Send Whatsapp'] },
 			{ condition: !this.doc.is_return && this.doc.docstatus === 1, visible_btns: ['Print Receipt', 'Email Receipt', 'Return','Send Whatsapp']},
 			{ condition: this.doc.is_return && this.doc.docstatus === 1, visible_btns: ['Print Receipt', 'Email Receipt','Send Whatsapp']}
 		];
@@ -442,7 +442,8 @@ posnext.PointOfSale.PastOrderSummary = class {
 
 	attach_payments_info(doc) {
 		this.$payment_container.html('');
-		doc.payments.forEach(p => {
+		// a Sales Order has no payments table
+		(doc.payments || []).forEach(p => {
 			if (p.amount) {
 				const payment_dom = this.get_payment_html(doc, p);
 				this.$payment_container.append(payment_dom);

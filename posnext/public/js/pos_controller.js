@@ -688,16 +688,7 @@ posnext.PointOfSale.Controller = class {
 						]);
 					});
 				},
-				edit_order: (name) => {
-					console.log("Edit Order...")
-					this.recent_order_list.toggle_component(false);
-					frappe.run_serially([
-						() => this.frm.refresh(name),
-						() => this.frm.call('reset_mode_of_payments'),
-						() => this.cart.load_invoice(),
-						() => this.item_selector.toggle_component(true)
-					]);
-				},
+				edit_order: (name) => this.edit_draft_order(name),
 				delete_order: (name) => {
 					frappe.model.delete_doc(this.frm.doc.doctype, name, () => {
 						this.recent_order_list.refresh_list();
@@ -713,6 +704,44 @@ posnext.PointOfSale.Controller = class {
 				}
 			}
 		})
+	}
+
+	// Load a draft Sales Order from Recent Orders into the cart, so its items,
+	// qty, rate etc. can be changed and it can be saved again or checked out.
+	async edit_draft_order(name) {
+		frappe.dom.freeze(__("Loading {0}...", [name]));
+		try {
+			// always load the latest saved version of the order
+			if (locals["Sales Order"] && locals["Sales Order"][name]) {
+				frappe.model.remove_from_locals("Sales Order", name);
+			}
+			const doc = await frappe.model.with_doc("Sales Order", name);
+			if (!doc || doc.docstatus !== 0) {
+				frappe.throw(__("Only draft orders can be edited in the cart."));
+			}
+
+			this.recent_order_list.toggle_component(false);
+			this.order_summary.toggle_component(false);
+			this.payment.toggle_component(false);
+			this.item_details.toggle_component(false);
+
+			// (the old code also called reset_mode_of_payments, a POS Invoice
+			// method that Sales Order does not have, so the cart never loaded)
+			this.frm.refresh(name);
+			this.frm.doc.custom_is_posnext = 1;
+
+			// show the order's VAT type in the selector without re-applying taxes
+			const vat_type = this.frm.doc.custom_type;
+			if (this.item_selector && this.item_selector.vat_type_field && in_list(["Shop Sales", "Export Sales"], vat_type)) {
+				this.item_selector.vat_type = vat_type;
+				this.item_selector.vat_type_field.set_input(vat_type);
+			}
+
+			this.cart.load_invoice();
+			this.item_selector.toggle_component(true);
+		} finally {
+			frappe.dom.unfreeze();
+		}
 	}
 
 	toggle_recent_order_list(show) {
