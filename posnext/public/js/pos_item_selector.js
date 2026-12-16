@@ -546,7 +546,12 @@ posnext.PointOfSale.ItemSelector = class {
 
 	handle_broken_image($img) {
 		const item_abbr = $($img).attr('alt');
-		$($img).parent().replaceWith(`<div class="item-display abbr">${item_abbr}</div>`);
+		const $image_box = $($img).parent();
+		// keep the stock qty pill and the promo badge that sit next to the image
+		const $extras = $image_box.children('.item-qty-pill, .promotional-badge').detach();
+		const $abbr = $(`<div class="item-display abbr" style="position: relative;"></div>`);
+		$abbr.append($extras).append(document.createTextNode(item_abbr || ''));
+		$image_box.replaceWith($abbr);
 	}
 	update_total_incoming_rate(total_rate){
 		if(this.total_incoming_rate){
