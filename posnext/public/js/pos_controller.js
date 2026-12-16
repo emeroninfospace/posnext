@@ -678,16 +678,7 @@ posnext.PointOfSale.Controller = class {
 			events: {
 				get_frm: () => this.frm,
 
-				process_return: (name) => {
-					this.recent_order_list.toggle_component(false);
-					frappe.db.get_doc('Sales Order', name).then((doc) => {
-						frappe.run_serially([
-							() => this.make_return_invoice(doc),
-							() => this.cart.load_invoice(),
-							() => this.item_selector.toggle_component(true)
-						]);
-					});
-				},
+				process_return: (name) => this.return_sales_order(name),
 				edit_order: (name) => this.edit_draft_order(name),
 				delete_order: (name) => {
 					frappe.model.delete_doc(this.frm.doc.doctype, name, () => {
@@ -704,6 +695,47 @@ posnext.PointOfSale.Controller = class {
 				}
 			}
 		})
+	}
+
+	// Return of a submitted POSNext order: a Credit Note against the Sales
+	// Invoice made from it (the old code tried to make a "Sales Invoice" return
+	// from the Sales Order name, which always failed).
+	async return_sales_order(name) {
+		const { message: invoices = [] } = await frappe.call({
+			method: "posnext.posnext.page.posnext.point_of_sale.get_invoices_for_return",
+			args: { sales_order: name },
+			freeze: true,
+		});
+		const open_credit_note = (invoice) => frappe.model.open_mapped_doc({
+			method: "erpnext.accounts.doctype.sales_invoice.sales_invoice.make_sales_return",
+			source_name: invoice,
+		});
+
+		if (!invoices.length) {
+			frappe.msgprint({
+				title: __("Nothing to Return"),
+				indicator: "orange",
+				message: __("Sales Order {0} has no submitted Sales Invoice yet, so there is nothing to return.", [name.bold()]),
+			});
+			return;
+		}
+		if (invoices.length === 1) {
+			return open_credit_note(invoices[0].name);
+		}
+		const d = new frappe.ui.Dialog({
+			title: __("Return against which invoice?"),
+			fields: [{
+				fieldname: "invoice", fieldtype: "Select", label: __("Sales Invoice"), reqd: 1,
+				options: invoices.map(inv => ({
+					value: inv.name,
+					label: `${inv.name} · ${frappe.datetime.str_to_user(inv.posting_date)} · ${format_currency(inv.grand_total)}`,
+				})),
+				default: invoices[0].name,
+			}],
+			primary_action_label: __("Make Credit Note"),
+			primary_action: ({ invoice }) => { d.hide(); open_credit_note(invoice); },
+		});
+		d.show();
 	}
 
 	// Load a draft Sales Order from Recent Orders into the cart, so its items,

@@ -347,8 +347,8 @@ this.highlight_checkout_btn(true);
 							callback: async function(){
 								const frm = me.events.get_frm();
 								frappe.dom.freeze();
-								frappe.model.set_value(frm.doc.doctype, frm.doc.name, 'customer', values['mobile_number']);
-								frm.script_manager.trigger('customer', frm.doc.doctype, frm.doc.name).then(() => {
+								// set_value already runs the form's 'customer' handlers (party details, sales person...); triggering them again made every call twice
+								frappe.model.set_value(frm.doc.doctype, frm.doc.name, 'customer', values['mobile_number']).then(() => {
 									frappe.run_serially([
 										() => me.fetch_customer_details(values['mobile_number']),
 										() => me.events.customer_details_updated(me.customer_info),
@@ -653,8 +653,8 @@ this.highlight_checkout_btn(true);
 					if (this.value) {
 						const frm = me.events.get_frm();
 						frappe.dom.freeze();
-						frappe.model.set_value(frm.doc.doctype, frm.doc.name, 'customer', this.value);
-						frm.script_manager.trigger('customer', frm.doc.doctype, frm.doc.name).then(() => {
+						// set_value already runs the form's 'customer' handlers (party details, sales person...); triggering them again made every call twice
+						frappe.model.set_value(frm.doc.doctype, frm.doc.name, 'customer', this.value).then(() => {
 							frappe.run_serially([
 								() => me.fetch_customer_details(this.value),
 								() => me.events.customer_details_updated(me.customer_info),
@@ -1851,8 +1851,8 @@ this.highlight_checkout_btn(true);
 					});
 					
 					const frm = me.events.get_frm();
+					// set_value runs the form's 'customer' handlers itself
 					await frappe.model.set_value(frm.doc.doctype, frm.doc.name, 'customer', mobile_number);
-					await frm.script_manager.trigger('customer', frm.doc.doctype, frm.doc.name);
 				}
 
 				// Update reference details
@@ -1877,8 +1877,8 @@ this.highlight_checkout_btn(true);
 			});
 			
 			const frm = this.events.get_frm();
+			// set_value runs the form's 'customer' handlers itself
 			await frappe.model.set_value(frm.doc.doctype, frm.doc.name, 'customer', mobile_number);
-			await frm.script_manager.trigger('customer', frm.doc.doctype, frm.doc.name);
 		}
 		
 		await this.events.save_draft_invoice();

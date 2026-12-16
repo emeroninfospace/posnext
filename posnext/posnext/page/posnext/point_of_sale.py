@@ -9,7 +9,7 @@ import frappe
 from frappe.utils import cint, flt, get_datetime
 from frappe.utils.nestedset import get_root_of
 
-from erpnext.accounts.doctype.pos_invoice.pos_invoice import get_stock_availability
+from erpnext.accounts.doctype.pos_invoice.pos_invoice import get_bundle_availability, get_stock_availability
 from erpnext.accounts.doctype.pos_profile.pos_profile import get_child_nodes, get_item_groups
 from erpnext.stock.utils import scan_barcode
 
@@ -60,6 +60,72 @@ def get_total_stock_availability(item_code, warehouses):
 	return flt(total, 6)
 
 
+def get_stock_qty_map(items, warehouses):
+	"""{item_code: stock} for a page of items: the same figure as
+	get_total_stock_availability (ERPNext's POS stock availability added up
+	over the warehouses), but in three queries for the whole page instead of
+	about four queries per item and warehouse."""
+	if not items or not warehouses or not all(warehouses):
+		return {item.item_code: get_total_stock_availability(item.item_code, warehouses or [None]) for item in items}
+
+	stock_codes = [item.item_code for item in items if item.is_stock_item]
+	per_warehouse = {}  # (item_code, warehouse) -> available qty
+
+	if stock_codes:
+		params = {"items": tuple(stock_codes), "warehouses": tuple(warehouses)}
+		for row in frappe.db.sql(
+			"""SELECT item_code, warehouse, actual_qty FROM `tabBin`
+			WHERE item_code IN %(items)s AND warehouse IN %(warehouses)s""",
+			params,
+			as_dict=True,
+		):
+			per_warehouse[(row.item_code, row.warehouse)] = row.actual_qty or 0
+
+		# qty in submitted POS Invoices not yet consolidated (get_pos_reserved_qty)
+		for child_table, qty_column in (("POS Invoice Item", "stock_qty"), ("Packed Item", "qty")):
+			for row in frappe.db.sql(
+				f"""SELECT p_item.item_code, p_item.warehouse, SUM(p_item.`{qty_column}`) AS reserved
+				FROM `tabPOS Invoice` p_inv, `tab{child_table}` p_item
+				WHERE p_inv.name = p_item.parent
+					AND IFNULL(p_inv.consolidated_invoice, '') = ''
+					AND p_item.docstatus = 1
+					AND p_item.item_code IN %(items)s
+					AND p_item.warehouse IN %(warehouses)s
+				GROUP BY p_item.item_code, p_item.warehouse""",
+				params,
+				as_dict=True,
+			):
+				key = (row.item_code, row.warehouse)
+				per_warehouse[key] = per_warehouse.get(key, 0) - flt(row.reserved)
+
+	# non-stock items: Product Bundles use ERPNext's bundle availability, others 0
+	other_codes = [item.item_code for item in items if not item.is_stock_item]
+	bundles = set(
+		frappe.get_all(
+			"Product Bundle", filters={"name": ["in", other_codes], "disabled": 0}, pluck="name"
+		)
+	) if other_codes else set()
+
+	result = {}
+	for item in items:
+		if item.is_stock_item or item.item_code in bundles:
+			if item.item_code in bundles:
+				values = [get_bundle_availability(item.item_code, wh) for wh in warehouses]
+			else:
+				# ERPNext returns bin qty minus a float reserved qty, so always a float
+				values = [flt(per_warehouse.get((item.item_code, wh), 0)) for wh in warehouses]
+			if len(values) == 1:
+				result[item.item_code] = values[0]
+			else:
+				total = 0
+				for value in values:
+					total += flt(value)
+				result[item.item_code] = flt(total, 6)
+		else:
+			result[item.item_code] = 0
+	return result
+
+
 def search_by_term(search_term,custom_show_alternative_item_for_pos_search, warehouse, price_list, stock_warehouses=None):
 	result = search_for_serial_or_batch_or_barcode_number(search_term) or {}
 
@@ -70,8 +136,6 @@ def search_by_term(search_term,custom_show_alternative_item_for_pos_search, ware
 
 	if not result:
 		return
-	print("RESSSSULT")
-	print(result)
 	item_doc = frappe.get_doc("Item", item_code)
 
 	if not item_doc:
@@ -262,6 +326,8 @@ def get_items(start, page_length, price_list, item_group, pos_profile, search_te
 		# newest price per item, as before
 		price_by_item.setdefault(row.item_code, row)
 
+	stock_by_item = get_stock_qty_map(items_data, stock_warehouses or [warehouse])
+
 	rack_by_item = {}
 	if custom_show_logical_rack:
 		for row in frappe.get_all(
@@ -278,7 +344,7 @@ def get_items(start, page_length, price_list, item_group, pos_profile, search_te
 			item['custom_logical_rack'] = rack_by_item[item.item_code]
 		uoms = uoms_by_item.get(item.item_code, [])
 		item["custom_item_uoms"] = [d.uom for d in uoms]
-		item.actual_qty = get_total_stock_availability(item.item_code, stock_warehouses or [warehouse])
+		item.actual_qty = stock_by_item[item.item_code]
 		item.uom = item.stock_uom
 		item_price = [price_by_item[item.item_code]] if item.item_code in price_by_item else []
 
@@ -407,61 +473,54 @@ def create_opening_voucher(pos_profile, company, balance_details):
 
 @frappe.whitelist()
 def get_past_order_list(search_term, status, pos_profile=None, limit=20):
-	# Changed to Sales Order for POSNext
+	"""Recent POSNext Sales Orders, newest first. The search text matches the
+	order number, customer or customer name, with or without a status."""
 	fields = ["name", "grand_total", "currency", "customer", "transaction_date", "modified"]
-	order_list = []
-	
-	# Add custom_is_posnext filter to only show POS orders
-	base_filters = {"custom_is_posnext": 1}
-	
+
+	filters = {"custom_is_posnext": 1}
 	if pos_profile:
-		base_filters["pos_profile"] = pos_profile
+		filters["pos_profile"] = pos_profile
+	if status:
+		filters["status"] = status
 
-	if search_term and status:
-		fltr1 = {**base_filters, "customer": ["like", "%{}%".format(search_term)], "status": status}
-		orders_by_customer = frappe.db.get_all(
-			"Sales Order",
-			filters=fltr1,
-			fields=fields,
-			page_length=limit,
-			order_by="transaction_date desc, modified desc"
-		)
-		
-		fltr2 = {**base_filters, "name": ["like", "%{}%".format(search_term)], "status": status}
-		orders_by_name = frappe.db.get_all(
-			"Sales Order",
-			filters=fltr2,
-			fields=fields,
-			page_length=limit,
-			order_by="transaction_date desc, modified desc"
-		)
+	or_filters = None
+	if search_term:
+		like = "%{}%".format(search_term)
+		or_filters = {"name": ["like", like], "customer": ["like", like], "customer_name": ["like", like]}
 
-		order_list = orders_by_customer + orders_by_name
-	elif status:
-		fltr = {**base_filters, "status": status}
-		order_list = frappe.db.get_all(
-			"Sales Order", 
-			filters=fltr, 
-			fields=fields, 
-			page_length=limit,
-			order_by="transaction_date desc, modified desc"
-		)
-	else:
-		# If no status specified, get all
-		order_list = frappe.db.get_all(
-			"Sales Order", 
-			filters=base_filters, 
-			fields=fields, 
-			page_length=limit,
-			order_by="transaction_date desc, modified desc"
-		)
+	order_list = frappe.db.get_all(
+		"Sales Order",
+		filters=filters,
+		or_filters=or_filters,
+		fields=fields,
+		page_length=cint(limit) or 20,
+		order_by="transaction_date desc, modified desc",
+	)
 
 	# Map transaction_date to posting_date and modified to posting_time for frontend compatibility
 	for order in order_list:
-		order['posting_date'] = order.get('transaction_date')
-		order['posting_time'] = get_datetime(order.get('modified')).strftime('%H:%M:%S')
-	
+		order["posting_date"] = order.get("transaction_date")
+		order["posting_time"] = get_datetime(order.get("modified")).strftime("%H:%M:%S")
+
 	return order_list
+
+
+@frappe.whitelist()
+def get_invoices_for_return(sales_order):
+	"""Submitted Sales Invoices made from a Sales Order: a POSNext order is
+	returned with a Credit Note against its invoice."""
+	frappe.has_permission("Sales Order", "read", sales_order, throw=True)
+	return frappe.db.sql(
+		"""
+		SELECT DISTINCT si.name, si.posting_date, si.grand_total, si.outstanding_amount
+		FROM `tabSales Invoice` si
+		INNER JOIN `tabSales Invoice Item` sii ON sii.parent = si.name
+		WHERE sii.sales_order = %s AND si.docstatus = 1 AND si.is_return = 0
+		ORDER BY si.posting_date DESC, si.name DESC
+		""",
+		sales_order,
+		as_dict=True,
+	)
 
 
 @frappe.whitelist()
@@ -522,20 +581,12 @@ def get_pos_profile_data(pos_profile):
 
 @frappe.whitelist()
 def create_customer(customer):
-	customer_check = frappe.db.sql(""" SELECT * FROM `tabCustomer` WHERE name=%s""",customer,as_dict=1)
-	if len(customer_check) == 0:
-		obj = {
-			"doctype": "Customer",
-			"customer_name": customer
-		}
-
-		frappe.get_doc(obj).insert()
-		frappe.db.commit()
+	if not frappe.db.exists("Customer", customer):
+		frappe.get_doc({"doctype": "Customer", "customer_name": customer}).insert()
 
 
-import frappe
-from frappe.utils.pdf import get_pdf
 from frappe.utils.file_manager import save_file
+from frappe.utils.pdf import get_pdf
 
 @frappe.whitelist()
 def generate_pdf_and_save(docname, doctype, print_format=None):
@@ -551,8 +602,6 @@ def generate_pdf_and_save(docname, doctype, print_format=None):
 
 	# Save the PDF as a file
 	file_doc = save_file(file_name, pdf_data, doctype, docname, is_private=0)
-	print("FILE DOOOOC")
-	print(file_doc)
 	return file_doc
 
 @frappe.whitelist()
@@ -566,12 +615,19 @@ def make_sales_return(source_name, target_doc=None):
 def get_lcr(customer=None, item_code=None):
 	d = None
 	if customer and item_code:
-		d = frappe.db.sql(f"""
-		SELECT item.rate FROM `tabSales Invoice Item` item INNER JOIN `tabSales Invoice` SI ON SI.name=item.parent
-		WHERE SI.customer='{customer}' AND item.item_code='{item_code}' 
-		ORDER BY SI.creation desc 
-		LIMIT 1
-		""", as_dict=True)
+		# values are passed as query parameters (they used to be pasted into the SQL)
+		d = frappe.db.sql(
+			"""
+			SELECT item.rate FROM `tabSales Invoice Item` item
+			INNER JOIN `tabSales Invoice` SI ON SI.name = item.parent
+			WHERE SI.customer = %(customer)s AND item.item_code = %(item_code)s
+				AND SI.docstatus = 1
+			ORDER BY SI.creation DESC
+			LIMIT 1
+			""",
+			{"customer": customer, "item_code": item_code},
+			as_dict=True,
+		)
 	if d:
 		return d[0].rate
 	else:

@@ -161,10 +161,9 @@ posnext.PointOfSale.PastOrderSummary = class {
 
 	bind_events() {
         this.$summary_container.on('click', '.return-btn', () => {
+            // opens a Credit Note form (or explains why there is nothing to
+            // return), so the summary stays as it is
             this.events.process_return(this.doc.name);
-            this.toggle_component(false);
-            this.$component.find('.no-summary-placeholder').css('display', 'flex');
-            this.$summary_wrapper.css('display', 'none');
         });
 
         this.$summary_container.on('click', '.edit-btn', () => {
